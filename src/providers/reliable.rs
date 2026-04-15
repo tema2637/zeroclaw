@@ -303,6 +303,54 @@ fn failure_reason(rate_limited: bool, non_retryable: bool) -> &'static str {
     }
 }
 
+/// Check if an error indicates the API key has exhausted its quota/balance.
+/// Unlike rate limiting (429), quota errors are permanent until a new key is used.
+/// When detected, the retry loop should rotate to the next API key.
+pub fn is_quota_exhausted(err: &anyhow::Error) -> bool {
+    let lower = err.to_string().to_lowercase();
+
+    let quota_hints = [
+        "insufficient balance",
+        "insufficient_balance",
+        "insufficient quota",
+        "insufficient_quota",
+        "quota exhausted",
+        "out of credits",
+        "out of tokens",
+        "no available package",
+        "package not active",
+        "purchase package",
+        "balance not enough",
+        "account balance",
+        "not enough credits",
+        "not enough tokens",
+        "zero balance",
+        "zero credits",
+        "zero tokens",
+        "credit expired",
+        "token expired",
+        "billing error",
+        "payment required",
+    ];
+
+    if quota_hints.iter().any(|hint| lower.contains(hint)) {
+        return true;
+    }
+
+    // Known provider codes for quota/balance errors
+    for token in lower.split(|c: char| !c.is_ascii_digit()) {
+        if let Ok(code) = token.parse::<u16>() {
+            // 1002: balance not enough (common in Chinese providers)
+            // 1113, 1311: plan/quota errors (Z.AI)
+            if matches!(code, 1002 | 1113 | 1311) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
 fn compact_error_detail(err: &anyhow::Error) -> String {
     super::sanitize_api_error(&err.to_string())
         .split_whitespace()
@@ -391,7 +439,7 @@ impl ReliableProvider {
         }
     }
 
-    /// Set additional API keys for round-robin rotation on rate-limit errors.
+    /// Set additional API keys for round-robin rotation on rate-limit/quota errors.
     pub fn with_api_keys(mut self, keys: Vec<String>) -> Self {
         self.api_keys = keys;
         self
@@ -424,11 +472,26 @@ impl ReliableProvider {
     /// Compute backoff duration, respecting Retry-After if present.
     fn compute_backoff(&self, base: u64, err: &anyhow::Error) -> u64 {
         if let Some(retry_after) = parse_retry_after_ms(err) {
-            // Use Retry-After but cap at 30s to avoid indefinite waits
-            retry_after.min(30_000).max(base)
+            // Use Retry-After but cap at 60s to avoid indefinite waits
+            retry_after.min(60_000).max(base)
         } else {
             base
         }
+    }
+
+    /// Rate-limit specific backoff with longer exponential growth.
+    /// Starts at 2s, grows up to 120s to handle sustained rate limits.
+    fn rate_limit_backoff(attempt: u32) -> u64 {
+        // 2s, 4s, 8s, 16s, 32s, 60s, 60s, ...
+        let base = 2_000_u64.saturating_mul(1_u64.saturating_pow(attempt));
+        base.min(60_000).max(2_000)
+    }
+
+    /// Maximum retries for rate-limit errors (separate from normal retries).
+    /// Rate limits often require longer waits, so we allow more attempts.
+    fn max_rate_limit_retries(&self) -> u32 {
+        // At least 8 attempts for rate limits (can take 2+ minutes total)
+        self.max_retries.max(8)
     }
 }
 
@@ -458,6 +521,9 @@ impl Provider for ReliableProvider {
         // Each iteration: attempt one (provider, model) call. On success, return
         // immediately. On non-retryable error, break to next provider. On
         // retryable error, sleep with exponential backoff and retry.
+        //
+        // Rate-limit errors (429) get a separate, longer retry loop with
+        // exponential backoff starting at 2s to handle sustained quotas.
         for current_model in &models {
             for (provider_name, provider) in &self.providers {
                 let mut backoff_ms = self.base_backoff_ms;
@@ -515,7 +581,9 @@ impl Provider for ReliableProvider {
                             }
 
                             let non_retryable_rate_limit = is_non_retryable_rate_limit(&e);
-                            let non_retryable = is_non_retryable(&e) || non_retryable_rate_limit;
+                            let quota_exhausted = is_quota_exhausted(&e);
+                            let non_retryable =
+                                is_non_retryable(&e) || non_retryable_rate_limit || quota_exhausted;
                             let rate_limited = is_rate_limited(&e);
                             let failure_reason = failure_reason(rate_limited, non_retryable);
                             let error_detail = compact_error_detail(&e);
@@ -568,6 +636,105 @@ impl Provider for ReliableProvider {
                                 );
                                 tokio::time::sleep(Duration::from_millis(wait)).await;
                                 backoff_ms = (backoff_ms.saturating_mul(2)).min(10_000);
+                            }
+                        }
+                    }
+                }
+
+                // Rate-limit extended retry: if we hit a 429 and exhausted normal
+                // retries, continue retrying with longer exponential backoff
+                // (2s → 4s → 8s → ... → 60s cap) for up to 8+ attempts.
+                if let Some(last_err) = failures.last() {
+                    if last_err.contains("rate_limited") {
+                        let max_rl_retries = self.max_rate_limit_retries();
+                        let normal_attempts = self.max_retries + 1;
+                        let mut rl_attempt = 0;
+
+                        while rl_attempt < (max_rl_retries.saturating_sub(normal_attempts)) {
+                            let total_attempt = normal_attempts + rl_attempt;
+                            let wait_ms = Self::rate_limit_backoff(rl_attempt);
+
+                            tracing::warn!(
+                                provider = provider_name,
+                                model = *current_model,
+                                attempt = total_attempt,
+                                max_attempts = max_rl_retries,
+                                backoff_ms = wait_ms,
+                                "Rate limit retry with extended backoff"
+                            );
+                            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+
+                            match provider
+                                .chat_with_system(system_prompt, message, current_model, temperature)
+                                .await
+                            {
+                                Ok(resp) => {
+                                    tracing::info!(
+                                        provider = provider_name,
+                                        model = *current_model,
+                                        attempt = total_attempt,
+                                        original_model = model,
+                                        "Provider recovered after rate-limit backoff"
+                                    );
+                                    let primary = self
+                                        .providers
+                                        .first()
+                                        .map(|(n, _)| n.as_str())
+                                        .unwrap_or("");
+                                    record_provider_fallback(
+                                        primary,
+                                        model,
+                                        provider_name,
+                                        current_model,
+                                    );
+                                    return Ok(resp);
+                                }
+                                Err(e) => {
+                                    if is_context_window_exceeded(&e) {
+                                        let error_detail = compact_error_detail(&e);
+                                        push_failure(
+                                            &mut failures,
+                                            provider_name,
+                                            current_model,
+                                            total_attempt + 1,
+                                            max_rl_retries,
+                                            "non_retryable",
+                                            &error_detail,
+                                        );
+                                        anyhow::bail!(
+                                            "Request exceeds model context window. Attempts:\n{}",
+                                            failures.join("\n")
+                                        );
+                                    }
+
+                                    let rate_limited = is_rate_limited(&e);
+                                    let non_retryable = is_non_retryable(&e)
+                                        || is_non_retryable_rate_limit(&e);
+                                    let reason = failure_reason(rate_limited, non_retryable);
+                                    let error_detail = compact_error_detail(&e);
+
+                                    push_failure(
+                                        &mut failures,
+                                        provider_name,
+                                        current_model,
+                                        total_attempt + 1,
+                                        max_rl_retries,
+                                        reason,
+                                        &error_detail,
+                                    );
+
+                                    if non_retryable {
+                                        tracing::warn!(
+                                            provider = provider_name,
+                                            model = *current_model,
+                                            error = %error_detail,
+                                            "Non-retryable error during rate-limit retry, stopping"
+                                        );
+                                        break;
+                                    }
+
+                                    rl_attempt += 1;
+                                }
                             }
                         }
                     }
@@ -681,7 +848,9 @@ impl Provider for ReliableProvider {
                             }
 
                             let non_retryable_rate_limit = is_non_retryable_rate_limit(&e);
-                            let non_retryable = is_non_retryable(&e) || non_retryable_rate_limit;
+                            let quota_exhausted = is_quota_exhausted(&e);
+                            let non_retryable =
+                                is_non_retryable(&e) || non_retryable_rate_limit || quota_exhausted;
                             let rate_limited = is_rate_limited(&e);
                             let failure_reason = failure_reason(rate_limited, non_retryable);
                             let error_detail = compact_error_detail(&e);
@@ -732,6 +901,117 @@ impl Provider for ReliableProvider {
                                 );
                                 tokio::time::sleep(Duration::from_millis(wait)).await;
                                 backoff_ms = (backoff_ms.saturating_mul(2)).min(10_000);
+                            }
+                        }
+                    }
+                }
+
+                // Rate-limit extended retry for chat_with_history
+                if let Some(last_err) = failures.last() {
+                    if last_err.contains("rate_limited") {
+                        let max_rl_retries = self.max_rate_limit_retries();
+                        let normal_attempts = self.max_retries + 1;
+                        let mut rl_attempt = 0;
+
+                        while rl_attempt < (max_rl_retries.saturating_sub(normal_attempts)) {
+                            let total_attempt = normal_attempts + rl_attempt;
+                            let wait_ms = Self::rate_limit_backoff(rl_attempt);
+
+                            tracing::warn!(
+                                provider = provider_name,
+                                model = *current_model,
+                                attempt = total_attempt,
+                                max_attempts = max_rl_retries,
+                                backoff_ms = wait_ms,
+                                "Rate limit retry with extended backoff"
+                            );
+                            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+
+                            match provider
+                                .chat_with_history(&effective_messages, current_model, temperature)
+                                .await
+                            {
+                                Ok(resp) => {
+                                    tracing::info!(
+                                        provider = provider_name,
+                                        model = *current_model,
+                                        attempt = total_attempt,
+                                        original_model = model,
+                                        context_truncated,
+                                        "Provider recovered after rate-limit backoff"
+                                    );
+                                    let primary = self
+                                        .providers
+                                        .first()
+                                        .map(|(n, _)| n.as_str())
+                                        .unwrap_or("");
+                                    record_provider_fallback(
+                                        primary,
+                                        model,
+                                        provider_name,
+                                        current_model,
+                                    );
+                                    return Ok(resp);
+                                }
+                                Err(e) => {
+                                    if is_context_window_exceeded(&e) && !context_truncated {
+                                        let dropped = truncate_for_context(&mut effective_messages);
+                                        if dropped > 0 {
+                                            context_truncated = true;
+                                            tracing::warn!(
+                                                provider = provider_name,
+                                                model = *current_model,
+                                                dropped,
+                                                remaining = effective_messages.len(),
+                                                "Context window exceeded during rate-limit retry; truncated and continuing"
+                                            );
+                                            rl_attempt += 1;
+                                            continue;
+                                        }
+                                        let error_detail = compact_error_detail(&e);
+                                        push_failure(
+                                            &mut failures,
+                                            provider_name,
+                                            current_model,
+                                            total_attempt + 1,
+                                            max_rl_retries,
+                                            "non_retryable",
+                                            &error_detail,
+                                        );
+                                        anyhow::bail!(
+                                            "Request exceeds model context window and cannot be reduced further. Attempts:\n{}",
+                                            failures.join("\n")
+                                        );
+                                    }
+
+                                    let rate_limited = is_rate_limited(&e);
+                                    let non_retryable = is_non_retryable(&e)
+                                        || is_non_retryable_rate_limit(&e);
+                                    let reason = failure_reason(rate_limited, non_retryable);
+                                    let error_detail = compact_error_detail(&e);
+
+                                    push_failure(
+                                        &mut failures,
+                                        provider_name,
+                                        current_model,
+                                        total_attempt + 1,
+                                        max_rl_retries,
+                                        reason,
+                                        &error_detail,
+                                    );
+
+                                    if non_retryable {
+                                        tracing::warn!(
+                                            provider = provider_name,
+                                            model = *current_model,
+                                            error = %error_detail,
+                                            "Non-retryable error during rate-limit retry, stopping"
+                                        );
+                                        break;
+                                    }
+
+                                    rl_attempt += 1;
+                                }
                             }
                         }
                     }
@@ -851,7 +1131,9 @@ impl Provider for ReliableProvider {
                             }
 
                             let non_retryable_rate_limit = is_non_retryable_rate_limit(&e);
-                            let non_retryable = is_non_retryable(&e) || non_retryable_rate_limit;
+                            let quota_exhausted = is_quota_exhausted(&e);
+                            let non_retryable =
+                                is_non_retryable(&e) || non_retryable_rate_limit || quota_exhausted;
                             let rate_limited = is_rate_limited(&e);
                             let failure_reason = failure_reason(rate_limited, non_retryable);
                             let error_detail = compact_error_detail(&e);
@@ -1008,7 +1290,9 @@ impl Provider for ReliableProvider {
                             }
 
                             let non_retryable_rate_limit = is_non_retryable_rate_limit(&e);
-                            let non_retryable = is_non_retryable(&e) || non_retryable_rate_limit;
+                            let quota_exhausted = is_quota_exhausted(&e);
+                            let non_retryable =
+                                is_non_retryable(&e) || non_retryable_rate_limit || quota_exhausted;
                             let rate_limited = is_rate_limited(&e);
                             let failure_reason = failure_reason(rate_limited, non_retryable);
                             let error_detail = compact_error_detail(&e);

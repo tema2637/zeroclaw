@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "allow": [
+      "Read(c:\\Users\\user\\.zeroclaw/**)",
+      "Bash(cargo check)"
+    ]
+  },
+  "$version": 3
+}

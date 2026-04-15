@@ -2625,6 +2625,13 @@ async fn process_channel_message(
     println!("  ⏳ Processing message...");
     let started_at = Instant::now();
 
+    // Send initial status message for Telegram and other supporting channels
+    let channel_ref_for_status = target_channel.as_ref();
+    if let Some(ch) = channel_ref_for_status {
+        let chat_id = msg.reply_target.clone();
+        let _ = ch.set_chat_status(&chat_id, "🤔 Думаю...").await;
+    }
+
     let force_fresh_session = take_pending_new_session(ctx.as_ref(), &history_key);
     if force_fresh_session {
         // `/new` should make the next user turn completely fresh even if
@@ -2986,9 +2993,24 @@ async fn process_channel_message(
             while notify_rx.recv().await.is_some() {}
         }))
     } else {
+        let status_channel = target_channel.clone();
+        let status_chat_id = msg.reply_target.clone();
         Some(tokio::spawn(async move {
             let thread_ts = notify_thread_root;
+            let mut last_status = String::new();
             while let Some(text) = notify_rx.recv().await {
+                // Send status update to status message if it looks like a progress message
+                if text.starts_with('\u{1f4ac}') || text.starts_with('\u{1f527}') || text.starts_with('\u{274c}') || text.starts_with('\u{2705}') {
+                    if let Some(ref ch) = status_channel {
+                        // Clean up the text for status (remove trailing newlines)
+                        let status_text = text.trim().to_string();
+                        if status_text != last_status {
+                            let _ = ch.set_chat_status(&status_chat_id, &status_text).await;
+                            last_status = status_text;
+                        }
+                    }
+                }
+
                 if let Some(ref ch) = notify_channel {
                     let _ = ch
                         .send(
@@ -2997,6 +3019,10 @@ async fn process_channel_message(
                         )
                         .await;
                 }
+            }
+            // Clear status when done
+            if let Some(ref ch) = status_channel {
+                ch.clear_chat_status(&status_chat_id);
             }
         }))
     };
@@ -4364,10 +4390,11 @@ fn build_channel_by_id(config: &Config, channel_id: &str) -> Result<Arc<dyn Chan
                 .ack_reactions
                 .unwrap_or(config.channels_config.ack_reactions);
             Ok(Arc::new(
-                TelegramChannel::new(
+                TelegramChannel::with_reply_only(
                     tg.bot_token.clone(),
                     tg.allowed_users.clone(),
                     tg.mention_only,
+                    tg.reply_only,
                 )
                 .with_ack_reactions(ack)
                 .with_streaming(tg.stream_mode, tg.draft_update_interval_ms)
@@ -4760,10 +4787,11 @@ fn collect_configured_channels(
             channels.push(ConfiguredChannel {
                 display_name: "Telegram",
                 channel: Arc::new(
-                    TelegramChannel::new(
+                    TelegramChannel::with_reply_only(
                         tg.bot_token.clone(),
                         tg.allowed_users.clone(),
                         tg.mention_only,
+                        tg.reply_only,
                     )
                     .with_ack_reactions(ack)
                     .with_streaming(tg.stream_mode, tg.draft_update_interval_ms)

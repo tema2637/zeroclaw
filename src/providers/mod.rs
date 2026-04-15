@@ -967,6 +967,8 @@ fn resolve_provider_credential(name: &str, credential_override: Option<&str>) ->
         "osaurus" => vec!["OSAURUS_API_KEY"],
         "telnyx" => vec!["TELNYX_API_KEY"],
         "azure_openai" | "azure-openai" | "azure" => vec!["AZURE_OPENAI_API_KEY"],
+        // Custom providers can use CUSTOM_API_KEY env var
+        name if name.starts_with("custom:") => vec!["CUSTOM_API_KEY"],
         _ => vec![],
     };
 
@@ -1046,6 +1048,7 @@ fn check_api_key_prefix(provider_name: &str, key: &str) -> Option<&'static str> 
     if matches { None } else { Some(expected) }
 }
 
+/// Parse and validate a custom provider URL.
 fn parse_custom_provider_url(
     raw_url: &str,
     provider_label: &str,
@@ -1067,6 +1070,64 @@ fn parse_custom_provider_url(
             "{provider_label} requires an http:// or https:// URL. Format: {format_hint}"
         ),
     }
+}
+
+/// Auth style supported by custom providers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CustomAuthStyle {
+    /// `Authorization: Bearer <key>`
+    Bearer,
+    /// `x-api-key: <key>`
+    XApiKey,
+    /// Zhipu/GLM JWT auth (HMAC-SHA256, 3.5 min expiry)
+    ZhipuJwt,
+    /// No authentication (local servers)
+    None,
+}
+
+/// Parsed custom provider specification.
+///
+/// Supports the following formats:
+/// - `custom:<url>` — Bearer auth (backward compatible)
+/// - `custom:bearer:<url>` — explicit Bearer auth
+/// - `custom:x-api-key:<url>` — X-Api-Key header auth
+/// - `custom:zhipu-jwt:<url>` — Zhipu JWT auth
+/// - `custom:none:<url>` — no authentication (local servers)
+#[derive(Debug, Clone)]
+struct CustomProviderSpec {
+    base_url: String,
+    auth_style: CustomAuthStyle,
+}
+
+/// Parse extended custom provider syntax with auth style detection.
+fn parse_custom_provider_spec(raw_name: &str) -> anyhow::Result<CustomProviderSpec> {
+    let remainder = raw_name
+        .strip_prefix("custom:")
+        .ok_or_else(|| anyhow::anyhow!("Internal error: expected custom: prefix"))?;
+
+    // Try to detect auth style prefix: `custom:<auth>:<url>`
+    // We look for the second colon that separates auth from URL.
+    // Valid auth prefixes: bearer:, x-api-key:, zhipu-jwt:, none:
+    let (auth_style, url_part) = if let Some(rest) = remainder.strip_prefix("bearer:") {
+        (CustomAuthStyle::Bearer, rest)
+    } else if let Some(rest) = remainder.strip_prefix("x-api-key:") {
+        (CustomAuthStyle::XApiKey, rest)
+    } else if let Some(rest) = remainder.strip_prefix("zhipu-jwt:") {
+        (CustomAuthStyle::ZhipuJwt, rest)
+    } else if let Some(rest) = remainder.strip_prefix("none:") {
+        (CustomAuthStyle::None, rest)
+    } else {
+        // No auth prefix — treat the whole remainder as URL (backward compatible)
+        (CustomAuthStyle::Bearer, remainder)
+    };
+
+    let base_url = parse_custom_provider_url(
+        url_part,
+        "Custom provider",
+        "custom:https://your-api.com or custom:bearer:https://your-api.com",
+    )?;
+
+    Ok(CustomProviderSpec { base_url, auth_style })
 }
 
 /// Factory: create the right provider from config (without custom URL)
@@ -1691,19 +1752,39 @@ fn create_provider_with_url_and_options(
         ))),
 
         // ── Bring Your Own Provider (custom URL) ───────────
-        // Format: "custom:https://your-api.com" or "custom:http://localhost:1234"
+        // Extended syntax: "custom:<auth>:<url>" or "custom:<url>" (backward compatible)
+        // Supported auth styles:
+        //   - custom:https://your-api.com          — Bearer auth (default)
+        //   - custom:bearer:https://your-api.com   — explicit Bearer auth
+        //   - custom:x-api-key:https://your-api.com — X-Api-Key header auth
+        //   - custom:zhipu-jwt:https://your-api.com — Zhipu JWT auth
+        //   - custom:none:https://your-api.com      — no authentication
         name if name.starts_with("custom:") => {
-            let base_url = parse_custom_provider_url(
-                name.strip_prefix("custom:").unwrap_or(""),
-                "Custom provider",
-                "custom:https://your-api.com",
-            )?;
+            let spec = parse_custom_provider_spec(name)?;
+            let display_name = "Custom";
+            let supports_vision = true;
+
+            tracing::info!(
+                provider = "custom",
+                base_url = %spec.base_url,
+                auth_style = ?spec.auth_style,
+                has_api_key = key.is_some(),
+                "Initializing custom provider"
+            );
+
+            let auth_style = match spec.auth_style {
+                CustomAuthStyle::Bearer => AuthStyle::Bearer,
+                CustomAuthStyle::XApiKey => AuthStyle::XApiKey,
+                CustomAuthStyle::ZhipuJwt => AuthStyle::ZhipuJwt,
+                CustomAuthStyle::None => AuthStyle::Bearer, // no key, so style doesn't matter
+            };
+
             let provider = OpenAiCompatibleProvider::new_with_vision(
-                "Custom",
-                &base_url,
+                display_name,
+                &spec.base_url,
                 key,
-                AuthStyle::Bearer,
-                true,
+                auth_style,
+                supports_vision,
             );
             let provider = if options.merge_system_into_user {
                 provider.with_merge_system_into_user()
@@ -1816,6 +1897,31 @@ pub fn create_resilient_provider_with_options(
                 tracing::warn!(
                     fallback_provider = fallback,
                     "Ignoring invalid fallback provider during initialization"
+                );
+            }
+        }
+    }
+
+    // If extra API keys are configured, add fallback providers with the same
+    // name/URL but different keys for quota exhaustion rotation.
+    for (i, extra_key) in reliability.api_keys.iter().enumerate() {
+        let fallback_name = format!("{primary_name}:key{}", i + 1);
+        let trimmed_key = extra_key.trim();
+        if trimmed_key.is_empty() {
+            continue;
+        }
+        match create_provider_with_url_and_options(
+            primary_name,
+            Some(trimmed_key),
+            api_url,
+            options,
+        ) {
+            Ok(provider) => providers.push((fallback_name, provider)),
+            Err(e) => {
+                tracing::warn!(
+                    provider = primary_name,
+                    key_index = i + 1,
+                    "Ignoring extra API key that failed to initialize: {e}"
                 );
             }
         }
@@ -3163,6 +3269,92 @@ mod tests {
     fn factory_custom_trims_whitespace() {
         let p = create_provider("custom:  https://my-llm.example.com  ", Some("key"));
         assert!(p.is_ok());
+    }
+
+    // ── Extended custom provider auth styles ────────────────
+
+    #[test]
+    fn factory_custom_bearer_explicit() {
+        let p = create_provider("custom:bearer:https://my-llm.example.com", Some("key"));
+        assert!(p.is_ok());
+    }
+
+    #[test]
+    fn factory_custom_x_api_key() {
+        let p = create_provider("custom:x-api-key:https://my-llm.example.com", Some("key"));
+        assert!(p.is_ok());
+    }
+
+    #[test]
+    fn factory_custom_zhipu_jwt() {
+        let p = create_provider("custom:zhipu-jwt:https://my-llm.example.com", Some("key"));
+        assert!(p.is_ok());
+    }
+
+    #[test]
+    fn factory_custom_no_auth() {
+        let p = create_provider("custom:none:https://my-llm.example.com", None);
+        assert!(p.is_ok());
+    }
+
+    #[test]
+    fn resolve_provider_credential_custom_uses_env() {
+        let _env_lock = env_lock();
+        let _guard = EnvGuard::set("CUSTOM_API_KEY", Some("custom-test-key"));
+        let resolved = resolve_provider_credential("custom:https://example.com", None);
+        assert_eq!(resolved.as_deref(), Some("custom-test-key"));
+    }
+
+    #[test]
+    fn resolve_provider_credential_custom_falls_back_to_generic() {
+        let _env_lock = env_lock();
+        let _custom_guard = EnvGuard::set("CUSTOM_API_KEY", None);
+        let _generic_guard = EnvGuard::set("ZEROCLAW_API_KEY", Some("generic-key"));
+        let resolved = resolve_provider_credential("custom:https://example.com", None);
+        assert_eq!(resolved.as_deref(), Some("generic-key"));
+    }
+
+    #[test]
+    fn parse_custom_provider_spec_bearer() {
+        let spec = parse_custom_provider_spec("custom:bearer:https://example.com").unwrap();
+        assert_eq!(spec.base_url, "https://example.com");
+        assert_eq!(spec.auth_style, CustomAuthStyle::Bearer);
+    }
+
+    #[test]
+    fn parse_custom_provider_spec_x_api_key() {
+        let spec = parse_custom_provider_spec("custom:x-api-key:https://example.com").unwrap();
+        assert_eq!(spec.base_url, "https://example.com");
+        assert_eq!(spec.auth_style, CustomAuthStyle::XApiKey);
+    }
+
+    #[test]
+    fn parse_custom_provider_spec_zhipu_jwt() {
+        let spec = parse_custom_provider_spec("custom:zhipu-jwt:https://example.com").unwrap();
+        assert_eq!(spec.base_url, "https://example.com");
+        assert_eq!(spec.auth_style, CustomAuthStyle::ZhipuJwt);
+    }
+
+    #[test]
+    fn parse_custom_provider_spec_none() {
+        let spec = parse_custom_provider_spec("custom:none:https://example.com").unwrap();
+        assert_eq!(spec.base_url, "https://example.com");
+        assert_eq!(spec.auth_style, CustomAuthStyle::None);
+    }
+
+    #[test]
+    fn parse_custom_provider_spec_backward_compatible() {
+        // No auth prefix — should default to Bearer
+        let spec = parse_custom_provider_spec("custom:https://example.com").unwrap();
+        assert_eq!(spec.base_url, "https://example.com");
+        assert_eq!(spec.auth_style, CustomAuthStyle::Bearer);
+    }
+
+    #[test]
+    fn parse_custom_provider_spec_invalid_url_errors() {
+        let result = parse_custom_provider_spec("custom:bearer:not-a-url");
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("requires a valid URL"));
     }
 
     // ── Anthropic-compatible custom endpoints ─────────────────

@@ -6756,6 +6756,12 @@ pub struct TelegramConfig {
     /// Direct messages are always processed.
     #[serde(default)]
     pub mention_only: bool,
+    /// When true, in group chats only respond to:
+    /// 1. Reply to the bot's messages
+    /// 2. Messages starting with `/bot <text>` command
+    /// Direct messages are always processed.
+    #[serde(default)]
+    pub reply_only: bool,
     /// Override for the top-level `ack_reactions` setting. When `None`, the
     /// channel falls back to `[channels_config].ack_reactions`. When set
     /// explicitly, it takes precedence.

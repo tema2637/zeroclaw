@@ -746,6 +746,7 @@ fn apply_tui_selections_to_config(app: &App, config: &mut Config) {
                     draft_update_interval_ms: 1000,
                     interrupt_on_new_message: false,
                     mention_only: false,
+                    reply_only: false,
                     ack_reactions: None,
                     proxy_url: None,
                 });
@@ -3461,6 +3462,7 @@ mod tests {
             draft_update_interval_ms: 1000,
             interrupt_on_new_message: false,
             mention_only: false,
+            reply_only: false,
             ack_reactions: None,
             proxy_url: None,
         });

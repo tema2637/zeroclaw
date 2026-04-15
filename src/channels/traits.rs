@@ -118,6 +118,17 @@ pub trait Channel: Send + Sync {
         Ok(())
     }
 
+    /// Send or update a status message in a chat (e.g., "🤔 Thinking...", "🔧 Using tool...").
+    /// The default implementation is a no-op; channels like Telegram should override.
+    async fn set_chat_status(&self, _chat_id: &str, _status_text: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Clear the status message for a chat.
+    fn clear_chat_status(&self, _chat_id: &str) {
+        // no-op by default
+    }
+
     /// Whether this channel supports progressive message updates via draft edits.
     fn supports_draft_updates(&self) -> bool {
         false

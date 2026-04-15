@@ -325,6 +325,10 @@ pub struct TelegramChannel {
     draft_update_interval_ms: u64,
     last_draft_edit: Mutex<std::collections::HashMap<String, std::time::Instant>>,
     mention_only: bool,
+    /// When true, in group chats the bot only responds to:
+    /// 1. Reply to the bot's messages
+    /// 2. Messages starting with `/bot <text>` command
+    reply_only: bool,
     bot_username: Mutex<Option<String>>,
     /// Base URL for the Telegram Bot API. Defaults to `https://api.telegram.org`.
     /// Override for local Bot API servers or testing.
@@ -338,6 +342,9 @@ pub struct TelegramChannel {
     voice_chats: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     pending_voice:
         Arc<std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>>,
+    /// Tracks the message ID of the current status update for a chat.
+    /// Key: chat_id, Value: (message_id, status_text)
+    status_message_id: Mutex<std::collections::HashMap<String, i64>>,
     /// Per-channel proxy URL override.
     proxy_url: Option<String>,
 }
@@ -351,6 +358,15 @@ enum EditMessageResult {
 
 impl TelegramChannel {
     pub fn new(bot_token: String, allowed_users: Vec<String>, mention_only: bool) -> Self {
+        Self::with_reply_only(bot_token, allowed_users, mention_only, false)
+    }
+
+    pub fn with_reply_only(
+        bot_token: String,
+        allowed_users: Vec<String>,
+        mention_only: bool,
+        reply_only: bool,
+    ) -> Self {
         let normalized_allowed = Self::normalize_allowed_users(allowed_users);
         let pairing = if normalized_allowed.is_empty() {
             let guard = PairingGuard::new(true, &[]);
@@ -373,6 +389,7 @@ impl TelegramChannel {
             last_draft_edit: Mutex::new(std::collections::HashMap::new()),
             typing_handle: Mutex::new(None),
             mention_only,
+            reply_only,
             bot_username: Mutex::new(None),
             api_base: "https://api.telegram.org".to_string(),
             transcription: None,
@@ -383,6 +400,7 @@ impl TelegramChannel {
             tts_config: None,
             voice_chats: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             pending_voice: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            status_message_id: Mutex::new(std::collections::HashMap::new()),
             proxy_url: None,
         }
     }
@@ -1305,6 +1323,39 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         })
     }
 
+    /// Check if the message is a reply to the bot's own message.
+    /// Used in reply_only mode to determine if the bot should respond.
+    fn is_reply_to_bot(&self, message: &serde_json::Value) -> bool {
+        let Some(reply) = message.get("reply_to_message") else {
+            return false;
+        };
+
+        // Check if the replied-to message is from a bot
+        let is_from_bot = reply
+            .get("from")
+            .and_then(|from| from.get("is_bot"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+
+        if !is_from_bot {
+            return false;
+        }
+
+        // If we know our bot's username, verify it matches
+        let bot_username = self.bot_username.lock();
+        if let Some(ref bot_username) = *bot_username {
+            reply
+                .get("from")
+                .and_then(|from| from.get("username"))
+                .and_then(serde_json::Value::as_str)
+                .map(|username| username == bot_username.as_str())
+                .unwrap_or(false)
+        } else {
+            // Username not fetched yet — trust is_bot flag as fallback
+            true
+        }
+    }
+
     /// Extract sender username and display identity from a Telegram message object.
     fn extract_sender_info(message: &serde_json::Value) -> (String, Option<String>, String) {
         let username = message
@@ -1423,16 +1474,23 @@ Allowlist Telegram username (without '@') or numeric user ID.",
 
         let (username, sender_id, sender_identity) = Self::extract_sender_info(message);
 
-        let mut identities = vec![username.as_str()];
-        if let Some(id) = sender_id.as_deref() {
-            identities.push(id);
-        }
-
-        if !self.is_any_user_allowed(identities.iter().copied()) {
-            return None;
-        }
-
         let is_group = Self::is_group_message(message);
+
+        // In reply_only group mode, skip the whitelist check since the bot is
+        // explicitly triggered by reply or /bot command — any group member can use it.
+        let skip_whitelist = self.reply_only && is_group;
+
+        if !skip_whitelist {
+            let mut identities = vec![username.as_str()];
+            if let Some(id) = sender_id.as_deref() {
+                identities.push(id);
+            }
+
+            if !self.is_any_user_allowed(identities.iter().copied()) {
+                return None;
+            }
+        }
+
         if self.mention_only && is_group {
             let bot_username = self.bot_username.lock();
             if let Some(ref bot_username) = *bot_username {
@@ -1443,6 +1501,31 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 return None;
             }
         }
+
+        // reply_only mode: in groups, only respond to:
+        // 1. Reply to the bot's messages
+        // 2. Messages starting with "/bot <text>" command
+        let text = if self.reply_only && is_group {
+            let is_reply_to_bot = self.is_reply_to_bot(message);
+            let is_bot_command = text.starts_with("/bot ") || text.starts_with("/bot@");
+
+            if !is_reply_to_bot && !is_bot_command {
+                return None;
+            }
+
+            // Strip the /bot command prefix if present
+            if is_bot_command {
+                // Find the first space after /bot or /bot@username
+                match text.find(' ') {
+                    Some(pos) => text[pos + 1..].to_string(),
+                    None => return None, // Just "/bot" with no text
+                }
+            } else {
+                text.to_string()
+            }
+        } else {
+            text.to_string()
+        };
 
         let chat_id = message
             .get("chat")
@@ -1471,7 +1554,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         let content = if self.mention_only && is_group {
             let bot_username = self.bot_username.lock();
             let bot_username = bot_username.as_ref()?;
-            Self::normalize_incoming_content(text, bot_username)?
+            Self::normalize_incoming_content(&text, bot_username)?
         } else {
             text.to_string()
         };
@@ -3010,6 +3093,75 @@ Ensure only one `zeroclaw` process is using this bot token."
             handle.abort();
         }
         Ok(())
+    }
+
+    /// Send or update a status message in a chat.
+    ///
+    /// Status messages show what the bot is doing:
+    /// - "🤔 Думаю..." — processing the request
+    /// - "🔧 Вызываю инструмент: shell" — using a tool
+    /// - "✅ Готово" — response sent
+    ///
+    /// The first call sends a new message; subsequent calls edit it in place.
+    async fn set_chat_status(
+        &self,
+        chat_id: &str,
+        status_text: &str,
+    ) -> anyhow::Result<()> {
+        let client = self.http_client();
+
+        // Check for existing status message ID (drop guard before await)
+        let existing_msg_id = {
+            let guard = self.status_message_id.lock();
+            guard.get(chat_id).copied()
+        };
+
+        if let Some(existing_msg_id) = existing_msg_id {
+            // Update existing status message
+            let edit_url = self.api_url("editMessageText");
+            let body = serde_json::json!({
+                "chat_id": chat_id,
+                "message_id": existing_msg_id,
+                "text": status_text,
+            });
+            let resp = client.post(&edit_url).json(&body).send().await;
+            if resp.is_ok() {
+                return Ok(());
+            }
+            // If edit fails, fall through to send new message
+        }
+
+        // Send new status message
+        let url = self.api_url("sendMessage");
+        let body = serde_json::json!({
+            "chat_id": chat_id,
+            "text": status_text,
+        });
+        match client.post(&url).json(&body).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(json) = resp.json::<serde_json::Value>().await {
+                    if let Some(msg_id) = json["result"]["message_id"].as_i64() {
+                        let mut guard = self.status_message_id.lock();
+                        guard.insert(chat_id.to_string(), msg_id);
+                    }
+                }
+            }
+            Ok(resp) => {
+                let status = resp.status();
+                let body_text = resp.text().await.unwrap_or_default();
+                tracing::warn!("Failed to send status message: {status}, {body_text}");
+            }
+            Err(e) => {
+                tracing::debug!("Failed to send status message: {e}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Clear the status message for a chat (used when response is sent).
+    fn clear_chat_status(&self, chat_id: &str) {
+        let mut guard = self.status_message_id.lock();
+        guard.remove(chat_id);
     }
 }
 
