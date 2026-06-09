@@ -140,7 +140,7 @@ ring = "0.17"
 prost = { version = "0.14", default-features = false, features = ["derive"], optional = true }
 
 # LRU cache for bounded sender state
-lru = "0.16"
+lru = "0.18"
 
 # Memory / persistence
 rusqlite = { version = "0.37", features = ["bundled"] }
